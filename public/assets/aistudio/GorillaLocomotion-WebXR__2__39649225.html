@@ -1,0 +1,1621 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gorilla Tag WebXR — Empty Space + Mirror</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #cfe4f7;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+    }
+    #hud {
+      position: fixed;
+      top: 14px;
+      left: 14px;
+      max-width: 380px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.76);
+      color: #f8fafc;
+      font-size: 13px;
+      line-height: 1.45;
+      backdrop-filter: blur(8px);
+      pointer-events: none;
+      z-index: 10;
+    }
+    #hud strong {
+      display: block;
+      font-size: 14px;
+      margin-bottom: 4px;
+      color: #93c5fd;
+    }
+    #hud .row {
+      opacity: 0.92;
+    }
+    #hud .status {
+      margin-top: 8px;
+      padding-top: 6px;
+      border-top: 1px solid rgba(255, 255, 255, 0.16);
+      font-size: 12px;
+      color: #cbd5e1;
+    }
+    #xrBtn {
+      position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+      padding: 12px 22px; border: 1px solid #fff; border-radius: 10px;
+      background: rgba(15,23,42,.85); color: #fff; font: 600 14px system-ui;
+      cursor: pointer; z-index: 20; user-select: none;
+    }
+    #xrBtn:disabled { opacity: .6; cursor: default; }
+    #xrMsg {
+      position: fixed; bottom: 70px; left: 50%; transform: translateX(-50%);
+      max-width: 90vw; text-align: center; padding: 6px 12px; border-radius: 8px;
+      background: rgba(15,23,42,.8); color: #fca5a5; font-size: 12px; z-index: 20;
+      display: none;
+    }
+    #hackDom {
+      position: fixed; top: 14px; right: 14px; width: 250px; padding: 12px;
+      background: rgba(0,10,0,.9); border: 1px solid #22ff66; border-radius: 6px;
+      color: #22ff66; font: 13px ui-monospace, Consolas, monospace; z-index: 30;
+      display: none; box-shadow: 0 0 18px rgba(34,255,102,.35);
+    }
+    #hackDom h3 { margin: 0 0 8px; font-size: 14px; letter-spacing: 2px; text-align: center; }
+    #hackDom button {
+      display: block; width: 100%; margin: 4px 0; padding: 7px; cursor: pointer;
+      background: #021; color: #22ff66; border: 1px solid #22ff66; border-radius: 4px;
+      font: inherit; text-align: left;
+    }
+    #hackDom button.on { background: #22ff66; color: #000; }
+  </style>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="hud">
+    <strong>Gorilla Tag WebXR</strong>
+    <div class="row"><b>VR:</b> Uses Gorilla Tag's exact speed (<code>jumpMultiplier = 1.1</code>, <code>maxJumpSpeed = 6.5</code>, <code>velocityLimit = 0.4</code>). Left stick Up/Down adjusts floor height; Right stick snap-turns; A resets; B opens Spawn Ragdolls; <b>Y opens the Hacker Menu</b> (point + trigger).</div>
+    <div class="row" style="margin-top:4px;"><b>Desktop Preview:</b> WASD stride, Space jump, Left-drag hand (+Shift = right), Right-drag orbit, <code>[</code>/<code>]</code> floor height, R reset, <b>H</b> hacker menu.</div>
+    <div class="status" id="statusText">Mode: Desktop Preview | Eye-to-floor: 0.50m</div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { Reflector } from 'three/addons/objects/Reflector.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+    import { clone as cloneSkinnedModel } from 'three/addons/utils/SkeletonUtils.js';
+
+    // =========================================================================
+    // Official GorillaLocomotion Constants (Another-Axiom Player.cs)
+    // =========================================================================
+    const GROUND_Y = 0;
+    const HAND_RADIUS = 0.08;
+    const HEAD_RADIUS = 0.14;
+    const DEFAULT_EYE_TO_FLOOR = 0.50;  // ~50cm below eyes = slightly below chest IRL
+    let GRAVITY = 9.81;
+
+    let MAX_ARM_LENGTH = 1.50;
+    const UNSTICK_DISTANCE = 1.0;
+    const RIG_VEL_WINDOW_SEC = 0.138;   // Equivalent to velocityHistorySize = 10 at 72Hz
+    const HAND_VEL_WINDOW_SEC = 0.055;
+    const VELOCITY_LIMIT = 0.4;         // Official Player.cs velocityLimit
+    let JUMP_MULTIPLIER = 1.1;        // Official Gorilla Tag jumpMultiplier
+    let MAX_JUMP_SPEED = 6.5;         // Official Gorilla Tag untagged maxJumpSpeed
+    const HAND_SLIP_FACTOR = 0.001;
+    const HEAD_SLIP_FACTOR = 0.03;
+
+    const GROUND_TILE_SIZE = 2.0;
+
+    let eyeToFloor = DEFAULT_EYE_TO_FLOOR;
+    let jumpHeight = 0;
+
+    // =========================================================================
+    // Renderer, Scene, Cameras
+    // =========================================================================
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
+    renderer.xr.enabled = true;
+    renderer.xr.setReferenceSpaceType('local');
+    document.body.appendChild(renderer.domElement);
+
+    // ---- Robust WebXR entry (replaces stock VRButton) -------------------
+    const xrBtn = document.createElement('button');
+    xrBtn.id = 'xrBtn';
+    const xrMsg = document.createElement('div');
+    xrMsg.id = 'xrMsg';
+    document.body.append(xrBtn, xrMsg);
+    let xrSession = null;
+
+    function showXRMsg(t) { xrMsg.textContent = t; xrMsg.style.display = t ? 'block' : 'none'; }
+
+    async function refreshXRButton() {
+      xrBtn.disabled = true;
+      xrBtn.textContent = 'CHECKING VR…';
+      if (!window.isSecureContext) {
+        xrBtn.textContent = 'VR NEEDS HTTPS';
+        showXRMsg('WebXR only works on https:// or localhost. Host this file over HTTPS (GitHub Pages, Netlify, etc.).');
+        return;
+      }
+      if (!('xr' in navigator)) {
+        xrBtn.textContent = 'VR NOT AVAILABLE';
+        showXRMsg('This browser has no WebXR. On Quest use the Meta Quest Browser.');
+        return;
+      }
+      try {
+        const ok = await navigator.xr.isSessionSupported('immersive-vr');
+        if (!ok) {
+          xrBtn.textContent = 'VR NOT SUPPORTED';
+          showXRMsg('No VR headset detected. Connect/wake your headset and reload.');
+          return;
+        }
+        showXRMsg('');
+        xrBtn.disabled = false;
+        xrBtn.textContent = xrSession ? 'EXIT VR' : 'ENTER VR';
+      } catch (e) {
+        xrBtn.textContent = 'VR ERROR';
+        showXRMsg('WebXR check failed: ' + e.message);
+      }
+    }
+
+    async function startXR() {
+      xrBtn.disabled = true;
+      xrBtn.textContent = 'STARTING…';
+      const featureSets = [
+        { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking', 'layers'] },
+        { optionalFeatures: ['local-floor'] },
+        {}
+      ];
+      let lastErr = null;
+      for (const init of featureSets) {
+        try {
+          const session = await navigator.xr.requestSession('immersive-vr', init);
+          xrSession = session;
+          session.addEventListener('end', () => { xrSession = null; refreshXRButton(); });
+          await renderer.xr.setSession(session);
+          xrBtn.disabled = false;
+          xrBtn.textContent = 'EXIT VR';
+          showXRMsg('');
+          return;
+        } catch (e) {
+          lastErr = e;
+          xrSession = null;
+        }
+      }
+      showXRMsg('Could not start VR: ' + (lastErr && lastErr.message ? lastErr.message : lastErr) + ' — tap to retry.');
+      refreshXRButton();
+    }
+
+    xrBtn.addEventListener('click', () => {
+      if (xrSession) xrSession.end().catch(() => {});
+      else startXR();
+    });
+    if (navigator.xr && navigator.xr.addEventListener) {
+      navigator.xr.addEventListener('devicechange', refreshXRButton); // headset plugged in / woken later
+    }
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && !xrSession) refreshXRButton(); });
+    refreshXRButton();
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0xd7e8f8);
+    scene.fog = new THREE.Fog(0xd7e8f8, 28, 95);
+
+    const playerRig = new THREE.Group();
+    scene.add(playerRig);
+
+    const vrCamera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.05, 140);
+    playerRig.add(vrCamera);
+
+    const desktopCamera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.05, 140);
+    scene.add(desktopCamera);
+
+    // =========================================================================
+    // Right-controller Spawn Ragdolls Menu (B toggles)
+    // Keep the menu attached to the controller grip so it follows the hand.
+    // =========================================================================
+    const rightControllerRay = renderer.xr.getController(1);
+    const rightControllerGrip = renderer.xr.getControllerGrip(1);
+    scene.add(rightControllerRay);
+    scene.add(rightControllerGrip);
+
+    const ragdollMenu = new THREE.Group();
+    ragdollMenu.visible = false;
+    ragdollMenu.position.set(0.16, 0.055, -0.25);
+    rightControllerGrip.add(ragdollMenu);
+
+    function makeMenuTexture(lines, width = 512, height = 256, background = '#101827') {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = background;
+      ctx.fillRect(0, 0, width, height);
+      ctx.strokeStyle = '#60a5fa';
+      ctx.lineWidth = 8;
+      ctx.strokeRect(4, 4, width - 8, height - 8);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 38px system-ui';
+      ctx.fillText(lines[0], width / 2, 62);
+      ctx.font = '24px system-ui';
+      ctx.fillStyle = '#cbd5e1';
+      for (let i = 1; i < lines.length; i++) ctx.fillText(lines[i], width / 2, 62 + i * 42);
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      return texture;
+    }
+
+    const menuPanel = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.34, 0.22),
+      new THREE.MeshBasicMaterial({ map: makeMenuTexture(['SPAWN RAGDOLLS', 'Point at the button', 'and press the trigger']) , side: THREE.DoubleSide })
+    );
+    ragdollMenu.add(menuPanel);
+    menuPanel.position.set(0, 0.09, 0);
+
+    const spawnButton = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.29, 0.075),
+      new THREE.MeshBasicMaterial({ map: makeMenuTexture(['SPAWN RAGDOLL'], 512, 128, '#166534'), side: THREE.DoubleSide })
+    );
+    spawnButton.position.set(0, -0.055, 0.002);
+    ragdollMenu.add(spawnButton);
+
+    const ragdollLoader = new GLTFLoader();
+    let ragdollTemplate = null;
+    let ragdollLoadFailed = false;
+    ragdollLoader.load(
+      './working_ragdoll.glb',
+      (gltf) => {
+        ragdollTemplate = gltf.scene;
+        const bounds = new THREE.Box3().setFromObject(ragdollTemplate);
+        const size = bounds.getSize(new THREE.Vector3());
+        const maxDimension = Math.max(size.x, size.y, size.z) || 1;
+        ragdollTemplate.scale.setScalar(1.15 / maxDimension);
+        const normalizedBounds = new THREE.Box3().setFromObject(ragdollTemplate);
+        ragdollTemplate.position.y -= normalizedBounds.min.y;
+      },
+      undefined,
+      (error) => {
+        ragdollLoadFailed = true;
+        console.error('Could not load working_ragdoll.glb. Keep it beside the HTML file.', error);
+      }
+    );
+
+    const spawnedRagdolls = [];
+    const menuRaycaster = new THREE.Raycaster();
+    const menuRayOrigin = new THREE.Vector3();
+    const menuRayDirection = new THREE.Vector3();
+    let previousBPressed = false;
+    let previousTriggerPressed = false;
+
+    function spawnRagdoll() {
+      if (!ragdollTemplate) {
+        console.warn(ragdollLoadFailed ? 'Ragdoll model failed to load.' : 'Ragdoll model is still loading.');
+        return;
+      }
+      const ragdoll = cloneSkinnedModel(ragdollTemplate);
+      const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(vrCamera.getWorldQuaternion(new THREE.Quaternion()));
+      const spawnPosition = vrCamera.getWorldPosition(new THREE.Vector3()).addScaledVector(forward, 1.15);
+      spawnPosition.y = Math.max(GROUND_Y, spawnPosition.y - 0.65);
+      ragdoll.position.copy(spawnPosition);
+      ragdoll.rotation.y = playerRig.rotation.y;
+      ragdoll.traverse((object) => {
+        if (object.isMesh) {
+          object.castShadow = true;
+          object.receiveShadow = true;
+        }
+      });
+      scene.add(ragdoll);
+      spawnedRagdolls.push({ object: ragdoll, velocityY: 0 });
+    }
+
+    function updateSpawnRagdollsMenu(session) {
+      if (!session) return;
+      const rightSource = Array.from(session.inputSources).find((source) => source.handedness === 'right');
+      const gp = rightSource && rightSource.gamepad;
+      if (!gp || !gp.buttons) return;
+
+      const bPressed = gp.buttons.length > 5 && gp.buttons[5].pressed;
+      if (bPressed && !previousBPressed) ragdollMenu.visible = !ragdollMenu.visible;
+      previousBPressed = bPressed;
+
+
+      const triggerPressed = gp.buttons.length > 0 && gp.buttons[0].pressed;
+      if (ragdollMenu.visible && triggerPressed && !previousTriggerPressed) {
+        rightControllerRay.updateMatrixWorld(true);
+        menuRayOrigin.setFromMatrixPosition(rightControllerRay.matrixWorld);
+        menuRayDirection.set(0, 0, -1).applyQuaternion(rightControllerRay.getWorldQuaternion(new THREE.Quaternion())).normalize();
+        menuRaycaster.set(menuRayOrigin, menuRayDirection);
+        ragdollMenu.updateMatrixWorld(true);
+        if (menuRaycaster.intersectObject(spawnButton, false).length > 0) spawnRagdoll();
+      }
+      previousTriggerPressed = triggerPressed;
+    }
+
+
+    // =========================================================================
+    // HACKER MENU  (Left controller Y button toggles in VR, H key on desktop)
+    // =========================================================================
+    const hackState = { speed: false, lowGrav: false, longArms: false, superJump: false };
+    const HACK_ROWS = [
+      { key: 'speed',     label: 'SPEED BOOST' },
+      { key: 'superJump', label: 'SUPER JUMP' },
+      { key: 'lowGrav',   label: 'LOW GRAVITY' },
+      { key: 'longArms',  label: 'LONG ARMS' },
+      { key: 'spawn',     label: 'SPAWN RAGDOLL', action: true },
+      { key: 'floor',     label: 'RE-LEVEL FLOOR', action: true },
+      { key: 'reset',     label: 'RESET ALL', action: true }
+    ];
+
+    function applyHacks() {
+      JUMP_MULTIPLIER = hackState.speed ? 1.9 : 1.1;
+      MAX_JUMP_SPEED  = hackState.superJump ? 14 : (hackState.speed ? 9 : 6.5);
+      GRAVITY         = hackState.lowGrav ? 3.2 : 9.81;
+      MAX_ARM_LENGTH  = hackState.longArms ? 3.0 : 1.50;
+    }
+
+    function doHackAction(key) {
+      if (key === 'spawn') spawnRagdoll();
+      else if (key === 'floor') eyeToFloor = DEFAULT_EYE_TO_FLOOR;
+      else if (key === 'reset') {
+        for (const k in hackState) hackState[k] = false;
+        applyHacks();
+      } else {
+        hackState[key] = !hackState[key];
+        applyHacks();
+      }
+      redrawHackMenu();
+      refreshHackDom();
+    }
+
+    // 3D panel
+    const HACK_W = 512, HACK_ROW_H = 64, HACK_HEADER = 80;
+    const HACK_H = HACK_HEADER + HACK_ROWS.length * HACK_ROW_H + 16;
+    const hackCanvas = document.createElement('canvas');
+    hackCanvas.width = HACK_W; hackCanvas.height = HACK_H;
+    const hackTex = new THREE.CanvasTexture(hackCanvas);
+    hackTex.colorSpace = THREE.SRGBColorSpace;
+
+    function redrawHackMenu(hoverIdx = -1) {
+      const c = hackCanvas.getContext('2d');
+      c.fillStyle = '#010a03'; c.fillRect(0, 0, HACK_W, HACK_H);
+      c.strokeStyle = '#22ff66'; c.lineWidth = 6; c.strokeRect(3, 3, HACK_W - 6, HACK_H - 6);
+      c.textAlign = 'center'; c.fillStyle = '#22ff66';
+      c.font = 'bold 40px monospace';
+      c.fillText('> HACKER MENU_', HACK_W / 2, 52);
+      HACK_ROWS.forEach((r, i) => {
+        const y = HACK_HEADER + i * HACK_ROW_H;
+        const on = !r.action && hackState[r.key];
+        c.fillStyle = on ? '#22ff66' : (i === hoverIdx ? '#0b3a1b' : '#021a0a');
+        c.fillRect(20, y, HACK_W - 40, HACK_ROW_H - 10);
+        c.strokeStyle = '#22ff66'; c.lineWidth = 2; c.strokeRect(20, y, HACK_W - 40, HACK_ROW_H - 10);
+        c.fillStyle = on ? '#000' : '#22ff66';
+        c.font = 'bold 28px monospace'; c.textAlign = 'left';
+        c.fillText(r.label, 36, y + 38);
+        c.textAlign = 'right';
+        c.fillText(r.action ? '[RUN]' : (on ? '[ON]' : '[OFF]'), HACK_W - 36, y + 38);
+      });
+      hackTex.needsUpdate = true;
+    }
+
+    const HACK_PANEL_W = 0.36;
+    const HACK_PANEL_H = HACK_PANEL_W * HACK_H / HACK_W;
+    const hackMenu = new THREE.Group();
+    hackMenu.visible = false;
+    hackMenu.position.set(-0.16, 0.12, -0.25);
+    hackMenu.rotation.set(-0.35, 0.25, 0);
+    const hackPanel = new THREE.Mesh(
+      new THREE.PlaneGeometry(HACK_PANEL_W, HACK_PANEL_H),
+      new THREE.MeshBasicMaterial({ map: hackTex, side: THREE.DoubleSide, transparent: true })
+    );
+    hackMenu.add(hackPanel);
+    const leftControllerGrip = renderer.xr.getControllerGrip(0);
+    scene.add(leftControllerGrip);
+    leftControllerGrip.add(hackMenu);
+    redrawHackMenu();
+
+    const hackRay = new THREE.Raycaster();
+    const _hv1 = new THREE.Vector3(), _hv2 = new THREE.Vector3(), _hq = new THREE.Quaternion();
+    let prevYPressed = false, prevHackTrigger = false, prevHackTriggerL = false;
+
+    function hackRowFromRay(controller) {
+      controller.updateMatrixWorld(true);
+      _hv1.setFromMatrixPosition(controller.matrixWorld);
+      controller.getWorldQuaternion(_hq);
+      _hv2.set(0, 0, -1).applyQuaternion(_hq).normalize();
+      hackRay.set(_hv1, _hv2);
+      hackMenu.updateMatrixWorld(true);
+      const hit = hackRay.intersectObject(hackPanel, false)[0];
+      if (!hit || !hit.uv) return -1;
+      const yPx = (1 - hit.uv.y) * HACK_H;
+      const idx = Math.floor((yPx - HACK_HEADER) / HACK_ROW_H);
+      return (idx >= 0 && idx < HACK_ROWS.length) ? idx : -1;
+    }
+
+    function updateHackMenu(session) {
+      if (!session) return;
+      const src = Array.from(session.inputSources);
+      const left = src.find(s => s.handedness === 'left');
+      const right = src.find(s => s.handedness === 'right');
+
+      // Y button (left controller, buttons[5]) toggles the menu
+      const lb = left && left.gamepad && left.gamepad.buttons;
+      const yPressed = !!(lb && lb.length > 5 && lb[5].pressed);
+      if (yPressed && !prevYPressed) {
+        hackMenu.visible = !hackMenu.visible;
+        if (hackMenu.visible) redrawHackMenu();
+      }
+      prevYPressed = yPressed;
+      if (!hackMenu.visible) return;
+
+      // Point with right controller, trigger to select
+      const rb = right && right.gamepad && right.gamepad.buttons;
+      const rTrig = !!(rb && rb.length > 0 && rb[0].pressed);
+      const hover = hackRowFromRay(rightControllerRay);
+      redrawHackMenu(hover);
+      if (rTrig && !prevHackTrigger && hover >= 0) doHackAction(HACK_ROWS[hover].key);
+      prevHackTrigger = rTrig;
+
+      // Also allow left trigger with left-hand ray
+      const lTrig = !!(lb && lb.length > 0 && lb[0].pressed);
+      if (lTrig && !prevHackTriggerL) {
+        const h2 = hackRowFromRay(renderer.xr.getController(0));
+        if (h2 >= 0) doHackAction(HACK_ROWS[h2].key);
+      }
+      prevHackTriggerL = lTrig;
+    }
+
+    // Desktop DOM version
+    const hackDom = document.createElement('div');
+    hackDom.id = 'hackDom';
+    document.body.appendChild(hackDom);
+    function refreshHackDom() {
+      hackDom.innerHTML = '<h3>&gt; HACKER MENU_</h3>';
+      HACK_ROWS.forEach(r => {
+        const b = document.createElement('button');
+        const on = !r.action && hackState[r.key];
+        if (on) b.className = 'on';
+        b.textContent = r.label + '  ' + (r.action ? '[RUN]' : (on ? '[ON]' : '[OFF]'));
+        b.addEventListener('click', () => doHackAction(r.key));
+        hackDom.appendChild(b);
+      });
+    }
+    refreshHackDom();
+    window.addEventListener('keydown', (e) => {
+      if (renderer.xr.isPresenting) return;
+      if (e.key === 'h' || e.key === 'H' || e.key === 'y' || e.key === 'Y') {
+        hackDom.style.display = hackDom.style.display === 'block' ? 'none' : 'block';
+      }
+    });
+
+    function updateSpawnedRagdolls(dt) {
+      for (let i = spawnedRagdolls.length - 1; i >= 0; i--) {
+        const item = spawnedRagdolls[i];
+        item.velocityY -= 9.81 * dt;
+        item.object.position.y += item.velocityY * dt;
+        if (item.object.position.y < GROUND_Y) {
+          item.object.position.y = GROUND_Y;
+          item.velocityY = 0;
+        }
+      }
+    }
+
+    // =========================================================================
+    // Lighting
+    // =========================================================================
+    const hemiLight = new THREE.HemisphereLight(0xf0f7ff, 0x9fb0c4, 0.95);
+    scene.add(hemiLight);
+
+    const sunLight = new THREE.DirectionalLight(0xfffcf5, 1.35);
+    sunLight.position.set(5, 12, 4);
+    sunLight.castShadow = true;
+    sunLight.shadow.mapSize.set(1024, 1024);
+    sunLight.shadow.camera.near = 1;
+    sunLight.shadow.camera.far = 30;
+    const shadowExtent = 6;
+    sunLight.shadow.camera.left = -shadowExtent;
+    sunLight.shadow.camera.right = shadowExtent;
+    sunLight.shadow.camera.top = shadowExtent;
+    sunLight.shadow.camera.bottom = -shadowExtent;
+    sunLight.shadow.bias = -0.0005;
+    sunLight.shadow.radius = 2;
+    scene.add(sunLight);
+    scene.add(sunLight.target);
+
+    // =========================================================================
+    // Empty Infinite Ground Plane (world y = 0)
+    // =========================================================================
+    function createGroundTexture() {
+      const size = 256;
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+
+      ctx.fillStyle = '#e8eef5';
+      ctx.fillRect(0, 0, size, size);
+
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.20)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(size / 2, 0);
+      ctx.lineTo(size / 2, size);
+      ctx.moveTo(0, size / 2);
+      ctx.lineTo(size, size / 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(100, 116, 139, 0.30)';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(0, 0, size, size);
+
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(110, 110);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = 4;
+      return tex;
+    }
+
+    const groundGeo = new THREE.PlaneGeometry(220, 220);
+    groundGeo.rotateX(-Math.PI / 2);
+    const groundMat = new THREE.MeshStandardMaterial({
+      map: createGroundTexture(),
+      roughness: 0.92,
+      metalness: 0.0
+    });
+    const groundMesh = new THREE.Mesh(groundGeo, groundMat);
+    groundMesh.position.y = GROUND_Y;
+    groundMesh.receiveShadow = true;
+    scene.add(groundMesh);
+
+    // =========================================================================
+    // Real-Time Mirror (Reflector + Collidable Frame)
+    // =========================================================================
+    const MIRROR_WIDTH = 2.2;
+    const MIRROR_HEIGHT = 1.95;
+    const MIRROR_POS = new THREE.Vector3(0, 1.03, -2.8);
+
+    const mirrorReflector = new Reflector(new THREE.PlaneGeometry(MIRROR_WIDTH, MIRROR_HEIGHT), {
+      clipBias: 0.003,
+      textureWidth: 1024,
+      textureHeight: 1024,
+      color: 0xd0d8e2
+    });
+    mirrorReflector.position.copy(MIRROR_POS);
+    scene.add(mirrorReflector);
+
+    const mirrorFrameMat = new THREE.MeshStandardMaterial({
+      color: 0x334155,
+      roughness: 0.45,
+      metalness: 0.25
+    });
+    const mirrorBacking = new THREE.Mesh(
+      new THREE.BoxGeometry(MIRROR_WIDTH + 0.14, MIRROR_HEIGHT + 0.12, 0.06),
+      mirrorFrameMat
+    );
+    mirrorBacking.position.set(MIRROR_POS.x, MIRROR_POS.y, MIRROR_POS.z - 0.036);
+    mirrorBacking.castShadow = true;
+    mirrorBacking.receiveShadow = true;
+    scene.add(mirrorBacking);
+
+    const mirrorTrimMat = new THREE.MeshStandardMaterial({
+      color: 0x64748b,
+      roughness: 0.35,
+      metalness: 0.3
+    });
+    const topTrim = new THREE.Mesh(new THREE.BoxGeometry(MIRROR_WIDTH + 0.16, 0.04, 0.08), mirrorTrimMat);
+    topTrim.position.set(MIRROR_POS.x, MIRROR_POS.y + MIRROR_HEIGHT * 0.5 + 0.04, MIRROR_POS.z - 0.03);
+    scene.add(topTrim);
+
+    const mirrorColliderBox = {
+      min: new THREE.Vector3(
+        MIRROR_POS.x - (MIRROR_WIDTH + 0.14) * 0.5,
+        0,
+        MIRROR_POS.z - 0.07
+      ),
+      max: new THREE.Vector3(
+        MIRROR_POS.x + (MIRROR_WIDTH + 0.14) * 0.5,
+        MIRROR_POS.y + MIRROR_HEIGHT * 0.5 + 0.06,
+        MIRROR_POS.z + 0.015
+      ),
+      slipPercentage: 0.02
+    };
+
+    // =========================================================================
+    // Player Model: Sphere for Head + Spheres for Hands
+    // =========================================================================
+    const headGeo = new THREE.SphereGeometry(HEAD_RADIUS, 28, 20);
+    const headMat = new THREE.MeshStandardMaterial({
+      color: 0x3b82f6,
+      roughness: 0.45,
+      metalness: 0.05,
+      side: THREE.FrontSide
+    });
+    const headMesh = new THREE.Mesh(headGeo, headMat);
+    headMesh.castShadow = true;
+    headMesh.receiveShadow = false;
+    scene.add(headMesh);
+
+    const handGeo = new THREE.SphereGeometry(HAND_RADIUS, 24, 18);
+    function makeHandMesh(colorHex) {
+      const mat = new THREE.MeshStandardMaterial({
+        color: colorHex,
+        emissive: 0x38bdf8,
+        emissiveIntensity: 0,
+        roughness: 0.38,
+        metalness: 0.05
+      });
+      const mesh = new THREE.Mesh(handGeo, mat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      scene.add(mesh);
+      return mesh;
+    }
+
+    // =========================================================================
+    // Locomotion & Hand State
+    // =========================================================================
+    function createHandState(side) {
+      return {
+        side,
+        active: false,
+        initialized: false,
+        grounded: false,
+        trackingLostTimer: 0,
+        ctrlLocalPos: new THREE.Vector3(),
+        ctrlLocalQuat: new THREE.Quaternion(),
+        prevRelLocalPos: new THREE.Vector3(),
+        plantedWorldPos: new THREE.Vector3(),
+        surfaceNormal: new THREE.Vector3(0, 1, 0),
+        worldPos: new THREE.Vector3(),
+        velHistory: [],
+        mesh: makeHandMesh(side === 'left' ? 0xf97316 : 0xfb923c)
+      };
+    }
+
+    const handStates = {
+      left: createHandState('left'),
+      right: createHandState('right')
+    };
+
+    const headLocalPos = new THREE.Vector3(0, 0, 0);
+    const headWorldPos = new THREE.Vector3(0, DEFAULT_EYE_TO_FLOOR, 0);
+    const playerVelocity = new THREE.Vector3();
+
+    // GorillaLocomotion StoreVelocities ring buffer (body displacement over RIG_VEL_WINDOW_SEC)
+    const rigVelHistory = [];
+    const denormalizedVelocityAverage = new THREE.Vector3();
+
+    let audioCtx = null;
+    function playTouchThump(speed) {
+      try {
+        if (!audioCtx) return;
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        const now = audioCtx.currentTime;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        const vol = Math.min(0.10, 0.02 + speed * 0.015);
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(115, now);
+        osc.frequency.exponentialRampToValueAtTime(48, now + 0.06);
+        gain.gain.setValueAtTime(vol, now);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.065);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(now);
+        osc.stop(now + 0.07);
+      } catch {
+        // Ignore
+      }
+    }
+
+    function unlockAudio() {
+      try {
+        if (!audioCtx) {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (Ctx) audioCtx = new Ctx();
+        } else if (audioCtx.state === 'suspended') {
+          audioCtx.resume();
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    function pulseHaptics(side, strength = 0.25, durationMs = 18) {
+      try {
+        const session = renderer.xr.getSession();
+        if (!session) return;
+        for (const source of session.inputSources) {
+          if (source.handedness === side && source.gamepad && source.gamepad.hapticActuators && source.gamepad.hapticActuators.length > 0) {
+            source.gamepad.hapticActuators[0].pulse(strength, durationMs);
+          }
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    function resetPlayer() {
+      jumpHeight = 0;
+      playerRig.position.set(0, (GROUND_Y + eyeToFloor) - headLocalPos.y, 0);
+      playerRig.rotation.set(0, 0, 0);
+      playerVelocity.set(0, 0, 0);
+      rigVelHistory.length = 0;
+      denormalizedVelocityAverage.set(0, 0, 0);
+      for (const h of [handStates.left, handStates.right]) {
+        h.initialized = false;
+        h.grounded = false;
+        h.velHistory.length = 0;
+      }
+    }
+
+    // =========================================================================
+    // Desktop Preview Input & Hand Simulation
+    // =========================================================================
+    const keys = new Set();
+    let orbitYaw = 0;
+    let orbitPitch = 0.26;
+    let orbitDist = 2.6;
+    let isOrbitDragging = false;
+    let isHandDragging = false;
+    let lastPointerX = 0;
+    let lastPointerY = 0;
+    let dragHandSide = 'left';
+    let stridePhase = 0;
+    let desktopJumpTimer = 0;
+
+    const desktopHandTarget = {
+      left: new THREE.Vector3(-0.30, -0.26, -0.32),
+      right: new THREE.Vector3(0.30, -0.26, -0.32)
+    };
+    const desktopHandCurrent = {
+      left: new THREE.Vector3(-0.30, -0.26, -0.32),
+      right: new THREE.Vector3(0.30, -0.26, -0.32)
+    };
+
+    window.addEventListener('keydown', (e) => {
+      if (renderer.xr.isPresenting) return;
+      unlockAudio();
+      const code = e.code;
+      keys.add(code);
+      if (code === 'Space' && desktopJumpTimer <= 0 && !e.repeat) {
+        desktopJumpTimer = 0.18;
+      }
+      if (code === 'KeyR') {
+        eyeToFloor = DEFAULT_EYE_TO_FLOOR;
+        resetPlayer();
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      keys.delete(e.code);
+    });
+
+    renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    renderer.domElement.addEventListener('pointerdown', (e) => {
+      if (renderer.xr.isPresenting) return;
+      unlockAudio();
+      lastPointerX = e.clientX;
+      lastPointerY = e.clientY;
+      if (e.button === 2 || e.button === 1) {
+        isOrbitDragging = true;
+      } else if (e.button === 0) {
+        isHandDragging = true;
+        dragHandSide = e.shiftKey ? 'right' : 'left';
+      }
+    });
+
+    window.addEventListener('pointermove', (e) => {
+      if (renderer.xr.isPresenting) return;
+      const dx = e.clientX - lastPointerX;
+      const dy = e.clientY - lastPointerY;
+      lastPointerX = e.clientX;
+      lastPointerY = e.clientY;
+
+      if (isOrbitDragging) {
+        orbitYaw -= dx * 0.006;
+        orbitPitch = THREE.MathUtils.clamp(orbitPitch + dy * 0.006, -0.15, 1.25);
+      } else if (isHandDragging) {
+        const target = desktopHandTarget[dragHandSide];
+        const cosY = Math.cos(orbitYaw);
+        const sinY = Math.sin(orbitYaw);
+        const moveScale = 0.0045;
+        target.x += (dx * cosY) * moveScale;
+        target.z += (-dx * sinY) * moveScale;
+        target.y = THREE.MathUtils.clamp(
+          target.y - dy * moveScale,
+          -eyeToFloor - 0.25,
+          0.35
+        );
+      }
+    });
+
+    window.addEventListener('pointerup', () => {
+      isOrbitDragging = false;
+      isHandDragging = false;
+    });
+
+    renderer.domElement.addEventListener('wheel', (e) => {
+      if (renderer.xr.isPresenting) return;
+      orbitDist = THREE.MathUtils.clamp(orbitDist + e.deltaY * 0.0025, 1.4, 8.5);
+    }, { passive: true });
+
+    function updateDesktopSimulation(dt) {
+      if (keys.has('BracketRight')) {
+        eyeToFloor = THREE.MathUtils.clamp(eyeToFloor - 0.35 * dt, 0.25, 1.50);
+      }
+      if (keys.has('BracketLeft')) {
+        eyeToFloor = THREE.MathUtils.clamp(eyeToFloor + 0.35 * dt, 0.25, 1.50);
+      }
+
+      headLocalPos.set(0, 0, 0);
+
+      let moveForward = 0;
+      let moveRight = 0;
+      if (keys.has('KeyW') || keys.has('ArrowUp')) moveForward += 1;
+      if (keys.has('KeyS') || keys.has('ArrowDown')) moveForward -= 1;
+      if (keys.has('KeyD') || keys.has('ArrowRight')) moveRight += 1;
+      if (keys.has('KeyA') || keys.has('ArrowLeft')) moveRight -= 1;
+
+      const hasMove = moveForward !== 0 || moveRight !== 0;
+      const floorRelY = -eyeToFloor;
+      const restY = Math.min(0.05, floorRelY + HAND_RADIUS + 0.16);
+
+      if (!isHandDragging) {
+        desktopHandTarget.left.set(-0.30, restY, -0.32);
+        desktopHandTarget.right.set(0.30, restY, -0.32);
+      }
+
+      if (desktopJumpTimer > 0) {
+        desktopJumpTimer -= dt;
+        const phase = 1 - Math.max(0, desktopJumpTimer) / 0.18;
+        const y = phase < 0.70
+          ? THREE.MathUtils.lerp(restY, floorRelY - 0.32, phase / 0.70)
+          : restY;
+        desktopHandTarget.left.set(-0.30, y, -0.25);
+        desktopHandTarget.right.set(0.30, y, -0.25);
+      } else if (hasMove) {
+        stridePhase += dt * 7.5;
+        const len = Math.hypot(moveForward, moveRight);
+        const nf = moveForward / len;
+        const nr = moveRight / len;
+        const sinY = Math.sin(orbitYaw);
+        const cosY = Math.cos(orbitYaw);
+        const dirX = nr * cosY - nf * sinY;
+        const dirZ = -nr * sinY - nf * cosY;
+
+        const applyStride = (side, phaseOffset) => {
+          const p = stridePhase + phaseOffset;
+          const sweep = Math.sin(p);
+          const lift = Math.cos(p);
+          const handY = lift < 0
+            ? floorRelY + 0.02
+            : Math.min(0.10, floorRelY + HAND_RADIUS + lift * 0.20);
+          const reach = 0.32;
+          const baseSideX = side === 'left' ? -0.30 : 0.30;
+          desktopHandTarget[side].set(
+            baseSideX + dirX * sweep * reach,
+            handY,
+            -0.18 + dirZ * sweep * reach
+          );
+        };
+        applyStride('left', 0);
+        applyStride('right', Math.PI);
+      }
+
+      const blend = 1 - Math.exp(-32 * dt);
+      desktopHandCurrent.left.lerp(desktopHandTarget.left, blend);
+      desktopHandCurrent.right.lerp(desktopHandTarget.right, blend);
+
+      handStates.left.active = true;
+      handStates.left.ctrlLocalPos.copy(desktopHandCurrent.left);
+      handStates.left.ctrlLocalQuat.identity();
+
+      handStates.right.active = true;
+      handStates.right.ctrlLocalPos.copy(desktopHandCurrent.right);
+      handStates.right.ctrlLocalQuat.identity();
+    }
+
+    // =========================================================================
+    // Direct Zero-Lag WebXR Pose Extraction & Snap Turn (Player.cs Turn())
+    // =========================================================================
+    let snapTurnReady = true;
+    const _turnQuat = new THREE.Quaternion();
+    const _turnPivot = new THREE.Vector3();
+
+    function turnPlayer(degrees) {
+      const rad = THREE.MathUtils.degToRad(degrees);
+      _turnQuat.setFromAxisAngle(new THREE.Vector3(0, 1, 0), rad);
+
+      _turnPivot.copy(headLocalPos).applyQuaternion(playerRig.quaternion).add(playerRig.position);
+      playerRig.position.sub(_turnPivot).applyQuaternion(_turnQuat).add(_turnPivot);
+      playerRig.quaternion.premultiply(_turnQuat);
+
+      playerVelocity.applyQuaternion(_turnQuat);
+      denormalizedVelocityAverage.applyQuaternion(_turnQuat);
+      for (const s of rigVelHistory) {
+        const v = new THREE.Vector3(s.vx, s.vy, s.vz).applyQuaternion(_turnQuat);
+        s.vx = v.x;
+        s.vy = v.y;
+        s.vz = v.z;
+      }
+      for (const h of [handStates.left, handStates.right]) {
+        h.grounded = false;
+        h.velHistory.length = 0;
+      }
+    }
+
+    function handleXRInputs(xrFrame, dt) {
+      const session = renderer.xr.getSession();
+      const refSpace = renderer.xr.getReferenceSpace();
+      updateSpawnRagdollsMenu(session);
+      updateHackMenu(session);
+
+      if (xrFrame && refSpace) {
+        const viewerPose = xrFrame.getViewerPose(refSpace);
+        if (viewerPose) {
+          const p = viewerPose.transform.position;
+          headLocalPos.set(p.x, p.y, p.z);
+        }
+      }
+
+      const seenSide = { left: false, right: false };
+
+      if (session) {
+        for (const source of session.inputSources) {
+          const side = source.handedness;
+          if (side !== 'left' && side !== 'right') continue;
+          seenSide[side] = true;
+
+          const target = handStates[side];
+          const gp = source.gamepad;
+
+          if (gp) {
+            if (side === 'left' && gp.axes && gp.axes.length >= 2) {
+              const stickY = gp.axes.length >= 4 ? gp.axes[3] : gp.axes[1];
+              if (Math.abs(stickY) > 0.35) {
+                eyeToFloor = THREE.MathUtils.clamp(eyeToFloor + stickY * 0.35 * dt, 0.25, 1.50);
+              }
+            }
+
+            if (side === 'right') {
+              if (gp.buttons) {
+                if (gp.buttons.length > 4 && gp.buttons[4].pressed) resetPlayer();
+              }
+              if (gp.axes && gp.axes.length >= 2) {
+                const stickX = gp.axes.length >= 4 ? gp.axes[2] : gp.axes[0];
+                if (Math.abs(stickX) > 0.68 && snapTurnReady) {
+                  snapTurnReady = false;
+                  turnPlayer(stickX > 0 ? -45 : 45);
+                } else if (Math.abs(stickX) < 0.30) {
+                  snapTurnReady = true;
+                }
+              }
+            }
+          }
+
+          let pose = null;
+          if (xrFrame && refSpace) {
+            if (source.gripSpace) {
+              pose = xrFrame.getPose(source.gripSpace, refSpace);
+            }
+            if (!pose && source.hand && xrFrame.getJointPose) {
+              const joint = source.hand.get('middle-finger-metacarpal') || source.hand.get('wrist');
+              if (joint) {
+                pose = xrFrame.getJointPose(joint, refSpace);
+              }
+            }
+            if (!pose && source.targetRaySpace) {
+              pose = xrFrame.getPose(source.targetRaySpace, refSpace);
+            }
+          }
+
+          if (pose) {
+            const p = pose.transform.position;
+            const o = pose.transform.orientation;
+            target.ctrlLocalPos.set(p.x, p.y, p.z);
+            target.ctrlLocalQuat.set(o.x, o.y, o.z, o.w);
+            target.active = true;
+            target.trackingLostTimer = 0;
+          } else if (target.active) {
+            target.trackingLostTimer += dt;
+            if (target.trackingLostTimer > 0.25) {
+              target.active = false;
+            }
+          }
+        }
+      }
+
+      if (!seenSide.left) handStates.left.active = false;
+      if (!seenSide.right) handStates.right.active = false;
+    }
+
+    // =========================================================================
+    // Exact Swept Sphere-vs-World Colliders (Ground + Mirror)
+    // =========================================================================
+    const _sweepDir = new THREE.Vector3();
+    const _closestPt = new THREE.Vector3();
+    const _hitPos = new THREE.Vector3();
+    const _normalTmp = new THREE.Vector3();
+
+    function sphereCastBox(startPos, radius, dir, maxDist, box, bestHit) {
+      const cx = THREE.MathUtils.clamp(startPos.x, box.min.x, box.max.x);
+      const cy = THREE.MathUtils.clamp(startPos.y, box.min.y, box.max.y);
+      const cz = THREE.MathUtils.clamp(startPos.z, box.min.z, box.max.z);
+      _closestPt.set(cx, cy, cz);
+
+      const dx0 = startPos.x - cx;
+      const dy0 = startPos.y - cy;
+      const dz0 = startPos.z - cz;
+      const distSq = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+
+      if (distSq <= radius * radius) {
+        if (distSq > 1e-10) {
+          const d = Math.sqrt(distSq);
+          _normalTmp.set(dx0 / d, dy0 / d, dz0 / d);
+        } else {
+          const px0 = startPos.x - box.min.x;
+          const px1 = box.max.x - startPos.x;
+          const py0 = startPos.y - box.min.y;
+          const py1 = box.max.y - startPos.y;
+          const pz0 = startPos.z - box.min.z;
+          const pz1 = box.max.z - startPos.z;
+          const minPen = Math.min(px0, px1, py0, py1, pz0, pz1);
+          if (minPen === py1) _normalTmp.set(0, 1, 0);
+          else if (minPen === py0) _normalTmp.set(0, -1, 0);
+          else if (minPen === px0) _normalTmp.set(-1, 0, 0);
+          else if (minPen === px1) _normalTmp.set(1, 0, 0);
+          else if (minPen === pz0) _normalTmp.set(0, 0, -1);
+          else _normalTmp.set(0, 0, 1);
+        }
+        if (dir.dot(_normalTmp) <= 0.02 && 0 < bestHit.distance) {
+          bestHit.hit = true;
+          bestHit.distance = 0;
+          bestHit.point.copy(_closestPt);
+          bestHit.normal.copy(_normalTmp);
+          bestHit.slipPercentage = box.slipPercentage;
+        }
+        return;
+      }
+
+      const minX = box.min.x - radius;
+      const maxX = box.max.x + radius;
+      const minY = box.min.y - radius;
+      const maxY = box.max.y + radius;
+      const minZ = box.min.z - radius;
+      const maxZ = box.max.z + radius;
+
+      let tMin = 0;
+      let tMax = maxDist;
+      let nx = 0, ny = 0, nz = 0;
+
+      if (Math.abs(dir.x) < 1e-8) {
+        if (startPos.x < minX || startPos.x > maxX) return;
+      } else {
+        const inv = 1 / dir.x;
+        let t1 = (minX - startPos.x) * inv;
+        let t2 = (maxX - startPos.x) * inv;
+        let s = -1;
+        if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; s = 1; }
+        if (t1 > tMin) { tMin = t1; nx = s; ny = 0; nz = 0; }
+        if (t2 < tMax) tMax = t2;
+        if (tMin > tMax) return;
+      }
+
+      if (Math.abs(dir.y) < 1e-8) {
+        if (startPos.y < minY || startPos.y > maxY) return;
+      } else {
+        const inv = 1 / dir.y;
+        let t1 = (minY - startPos.y) * inv;
+        let t2 = (maxY - startPos.y) * inv;
+        let s = -1;
+        if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; s = 1; }
+        if (t1 > tMin) { tMin = t1; nx = 0; ny = s; nz = 0; }
+        if (t2 < tMax) tMax = t2;
+        if (tMin > tMax) return;
+      }
+
+      if (Math.abs(dir.z) < 1e-8) {
+        if (startPos.z < minZ || startPos.z > maxZ) return;
+      } else {
+        const inv = 1 / dir.z;
+        let t1 = (minZ - startPos.z) * inv;
+        let t2 = (maxZ - startPos.z) * inv;
+        let s = -1;
+        if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; s = 1; }
+        if (t1 > tMin) { tMin = t1; nx = 0; ny = 0; nz = s; }
+        if (t2 < tMax) tMax = t2;
+        if (tMin > tMax) return;
+      }
+
+      if (tMin >= 0 && tMin <= maxDist && tMin < bestHit.distance) {
+        _hitPos.copy(startPos).addScaledVector(dir, tMin);
+        const pcx = THREE.MathUtils.clamp(_hitPos.x, box.min.x, box.max.x);
+        const pcy = THREE.MathUtils.clamp(_hitPos.y, box.min.y, box.max.y);
+        const pcz = THREE.MathUtils.clamp(_hitPos.z, box.min.z, box.max.z);
+        bestHit.hit = true;
+        bestHit.distance = tMin;
+        bestHit.point.set(pcx, pcy, pcz);
+
+        const ex = _hitPos.x - pcx;
+        const ey = _hitPos.y - pcy;
+        const ez = _hitPos.z - pcz;
+        const len = Math.hypot(ex, ey, ez);
+        if (len > 1e-5) {
+          bestHit.normal.set(ex / len, ey / len, ez / len);
+        } else {
+          bestHit.normal.set(nx, ny, nz);
+        }
+        bestHit.slipPercentage = box.slipPercentage;
+      }
+    }
+
+    function sweepWorldSphere(startPos, radius, moveVec, outHit, defaultSlip) {
+      outHit.hit = false;
+      outHit.distance = Infinity;
+      outHit.slipPercentage = defaultSlip;
+
+      const maxDist = moveVec.length();
+      if (maxDist > 1e-7) {
+        _sweepDir.copy(moveVec).divideScalar(maxDist);
+      } else {
+        _sweepDir.set(0, -1, 0);
+      }
+
+      if (startPos.y <= GROUND_Y + radius) {
+        if (_sweepDir.y <= 0.02) {
+          outHit.hit = true;
+          outHit.distance = 0;
+          outHit.point.set(startPos.x, GROUND_Y, startPos.z);
+          outHit.normal.set(0, 1, 0);
+          outHit.slipPercentage = defaultSlip;
+        }
+      } else if (_sweepDir.y < -1e-6) {
+        const t = (GROUND_Y + radius - startPos.y) / _sweepDir.y;
+        if (t >= 0 && t <= maxDist && t < outHit.distance) {
+          outHit.hit = true;
+          outHit.distance = t;
+          outHit.point.set(startPos.x + _sweepDir.x * t, GROUND_Y, startPos.z + _sweepDir.z * t);
+          outHit.normal.set(0, 1, 0);
+          outHit.slipPercentage = defaultSlip;
+        }
+      }
+
+      sphereCastBox(startPos, radius, _sweepDir, maxDist, mirrorColliderBox, outHit);
+      return outHit.hit;
+    }
+
+    const _sweepHit1 = { hit: false, distance: 0, point: new THREE.Vector3(), normal: new THREE.Vector3(), slipPercentage: 0 };
+    const _sweepHit2 = { hit: false, distance: 0, point: new THREE.Vector3(), normal: new THREE.Vector3(), slipPercentage: 0 };
+    const _slideMove = new THREE.Vector3();
+    const _firstImpactPos = new THREE.Vector3();
+
+    function moveSphereWithCollisions(startPos, radius, moveVec, defaultSlip, outPos, outNormal) {
+      if (!sweepWorldSphere(startPos, radius, moveVec, _sweepHit1, defaultSlip)) {
+        outPos.copy(startPos).add(moveVec);
+        return false;
+      }
+
+      outNormal.copy(_sweepHit1.normal);
+      const slip = _sweepHit1.slipPercentage !== null ? _sweepHit1.slipPercentage : defaultSlip;
+
+      _firstImpactPos.copy(_sweepHit1.point).addScaledVector(_sweepHit1.normal, radius + 0.0002);
+
+      const moveLen = moveVec.length();
+      const remainingFrac = moveLen > 1e-7 ? Math.max(0, 1 - _sweepHit1.distance / moveLen) : 0;
+      _slideMove.copy(moveVec).multiplyScalar(remainingFrac);
+      const dotN = _slideMove.dot(_sweepHit1.normal);
+      if (dotN < 0) {
+        _slideMove.addScaledVector(_sweepHit1.normal, -dotN);
+      }
+      _slideMove.multiplyScalar(slip);
+
+      if (_slideMove.lengthSq() > 1e-10) {
+        if (sweepWorldSphere(_firstImpactPos, radius, _slideMove, _sweepHit2, defaultSlip)) {
+          outPos.copy(_sweepHit2.point).addScaledVector(_sweepHit2.normal, radius + 0.0002);
+        } else {
+          outPos.copy(_firstImpactPos).add(_slideMove);
+        }
+      } else {
+        outPos.copy(_firstImpactPos);
+      }
+
+      return true;
+    }
+
+    // =========================================================================
+    // Core Gorilla Tag Locomotion Step (Exact StoreVelocities() + Limits)
+    // =========================================================================
+    const _relLocalPos = new THREE.Vector3();
+    const _localDelta = new THREE.Vector3();
+    const _worldDelta = new THREE.Vector3();
+    const _desiredHandWorld = new THREE.Vector3();
+    const _relArmVec = new THREE.Vector3();
+    const _handMoveVec = new THREE.Vector3();
+    const _resolvedHandPos = new THREE.Vector3();
+    const _hitNormal = new THREE.Vector3();
+    const _pushVel = new THREE.Vector3();
+    const _corr0 = new THREE.Vector3();
+    const _corr1 = new THREE.Vector3();
+    const _prevHeadWorld = new THREE.Vector3();
+    const _headMoveVec = new THREE.Vector3();
+    const _resolvedHeadPos = new THREE.Vector3();
+    const _rigStartPos = new THREE.Vector3();
+
+    function computeHandLocalPushVel(hand, outVec) {
+      const hist = hand.velHistory;
+      if (hist.length === 0) {
+        outVec.set(0, 0, 0);
+        return;
+      }
+      let sx = 0, sy = 0, sz = 0;
+      for (let i = 0; i < hist.length; i++) {
+        sx += hist[i].vx;
+        sy += hist[i].vy;
+        sz += hist[i].vz;
+      }
+      outVec.set(sx / hist.length, sy / hist.length, sz / hist.length);
+    }
+
+    function computeDesiredHandWorld(hand, outVec) {
+      outVec.copy(hand.ctrlLocalPos).applyQuaternion(playerRig.quaternion).add(playerRig.position);
+      _relArmVec.copy(outVec).sub(headWorldPos);
+      if (_relArmVec.length() > MAX_ARM_LENGTH) {
+        _relArmVec.setLength(MAX_ARM_LENGTH);
+        outVec.copy(headWorldPos).add(_relArmVec);
+      }
+    }
+
+    function recordRigVelocity(dt, elapsedSec, startRigX, startJumpHeight, startRigZ) {
+      if (dt > 0.0001) {
+        const vx = (playerRig.position.x - startRigX) / dt;
+        const vy = (jumpHeight - startJumpHeight) / dt;
+        const vz = (playerRig.position.z - startRigZ) / dt;
+        rigVelHistory.push({ t: elapsedSec, dt, vx, vy, vz });
+      }
+      while (rigVelHistory.length > 0 && elapsedSec - rigVelHistory[0].t > RIG_VEL_WINDOW_SEC) {
+        rigVelHistory.shift();
+      }
+
+      // Average displacement over the full 0.138s (10-frame @ 72Hz) window, matching Player.cs StoreVelocities()
+      let dxSum = 0, dySum = 0, dzSum = 0;
+      for (let i = 0; i < rigVelHistory.length; i++) {
+        const s = rigVelHistory[i];
+        dxSum += s.vx * s.dt;
+        dySum += s.vy * s.dt;
+        dzSum += s.vz * s.dt;
+      }
+      denormalizedVelocityAverage.set(
+        dxSum / RIG_VEL_WINDOW_SEC,
+        dySum / RIG_VEL_WINDOW_SEC,
+        dzSum / RIG_VEL_WINDOW_SEC
+      );
+    }
+
+    function stepGorillaLocomotion(dt, elapsedSec) {
+      const handsArr = [handStates.left, handStates.right];
+
+      // 1. Track raw hand push speed (used only for touch feedback & passive-arm floor check)
+      for (const h of handsArr) {
+        if (!h.active) {
+          h.initialized = false;
+          h.grounded = false;
+          h.velHistory.length = 0;
+          continue;
+        }
+
+        _relLocalPos.set(h.ctrlLocalPos.x, h.ctrlLocalPos.y - headLocalPos.y, h.ctrlLocalPos.z);
+
+        if (!h.initialized) {
+          h.prevRelLocalPos.copy(_relLocalPos);
+          h.initialized = true;
+          h.velHistory.length = 0;
+        } else if (dt > 0.0001) {
+          _localDelta.copy(_relLocalPos).sub(h.prevRelLocalPos);
+          if (_localDelta.lengthSq() > 0.36) {
+            _localDelta.setLength(0.6);
+          }
+          _worldDelta.copy(_localDelta).applyQuaternion(playerRig.quaternion);
+
+          h.velHistory.push({
+            t: elapsedSec,
+            vx: -_worldDelta.x / dt,
+            vy: -_worldDelta.y / dt,
+            vz: -_worldDelta.z / dt
+          });
+          h.prevRelLocalPos.copy(_relLocalPos);
+        }
+
+        while (h.velHistory.length > 0 && elapsedSec - h.velHistory[0].t > HAND_VEL_WINDOW_SEC) {
+          h.velHistory.shift();
+        }
+      }
+
+      // Save frame start position (compensated for real-life headLocalPos.y)
+      const startRigX = playerRig.position.x;
+      const startJumpHeight = jumpHeight;
+      const startRigZ = playerRig.position.z;
+
+      // 2. Gravity integration
+      const wasAnyGrounded = handsArr[0].grounded || handsArr[1].grounded;
+      if (!wasAnyGrounded || playerVelocity.y > 0) {
+        playerVelocity.y -= GRAVITY * dt;
+      }
+
+      _prevHeadWorld.copy(headLocalPos).applyQuaternion(playerRig.quaternion).add(playerRig.position);
+
+      playerRig.position.x += playerVelocity.x * dt;
+      playerRig.position.z += playerVelocity.z * dt;
+      jumpHeight += playerVelocity.y * dt;
+      if (jumpHeight <= 0) {
+        jumpHeight = 0;
+        if (playerVelocity.y < 0) playerVelocity.y = 0;
+      }
+      playerRig.position.y = (GROUND_Y + eyeToFloor + jumpHeight) - headLocalPos.y;
+      headWorldPos.copy(headLocalPos).applyQuaternion(playerRig.quaternion).add(playerRig.position);
+
+      // 3. Swept Hand Collisions & Gorilla Tag Surface Anchoring
+      const groundedList = [];
+      for (const h of handsArr) {
+        if (!h.active) continue;
+
+        computeDesiredHandWorld(h, _desiredHandWorld);
+        computeHandLocalPushVel(h, _pushVel);
+
+        if (h.grounded && playerVelocity.y > 0.5 && _desiredHandWorld.y > h.plantedWorldPos.y + 0.004) {
+          h.grounded = false;
+        }
+
+        let startPos;
+        if (h.grounded) {
+          startPos = h.plantedWorldPos;
+          if (_desiredHandWorld.distanceTo(startPos) > UNSTICK_DISTANCE) {
+            h.grounded = false;
+            startPos = _desiredHandWorld;
+          }
+        } else {
+          startPos = h.worldPos.lengthSq() > 0 && h.initialized ? h.worldPos : _desiredHandWorld;
+          if (startPos.distanceTo(_desiredHandWorld) > 0.6) {
+            startPos = _desiredHandWorld;
+          }
+        }
+
+        _handMoveVec.copy(_desiredHandWorld).sub(startPos);
+        if (h.grounded && h.surfaceNormal.y > 0.5) {
+          _handMoveVec.y -= 0.002;
+        }
+
+        const hitSurface = moveSphereWithCollisions(startPos, HAND_RADIUS, _handMoveVec, HAND_SLIP_FACTOR, _resolvedHandPos, _hitNormal);
+
+        let stillGrounded = hitSurface;
+        if (h.grounded && hitSurface) {
+          const pullAway = _handMoveVec.dot(_hitNormal);
+          if (pullAway > 0.006 || (_hitNormal.y > 0.5 && _desiredHandWorld.y > _resolvedHandPos.y + 0.006)) {
+            stillGrounded = false;
+          }
+        }
+
+        if (stillGrounded) {
+          if (!h.grounded) {
+            h.grounded = true;
+            const impactSpeed = _pushVel.length();
+            if (impactSpeed > 0.30) {
+              playTouchThump(impactSpeed);
+            }
+            if (renderer.xr.isPresenting) {
+              pulseHaptics(h.side, Math.min(0.40, 0.12 + impactSpeed * 0.04), 16);
+            }
+          }
+
+          // Cancel momentum when hand anchors (like Player.cs playerRigidBody.velocity = Vector3.zero)
+          playerVelocity.set(0, 0, 0);
+
+          h.plantedWorldPos.copy(_resolvedHandPos);
+          h.surfaceNormal.copy(_hitNormal);
+
+          const corr = groundedList.length === 0 ? _corr0 : _corr1;
+          corr.copy(_resolvedHandPos).sub(_desiredHandWorld);
+
+          if (_hitNormal.y > 0.5) {
+            if (corr.y < 0) corr.y = 0;
+            if (jumpHeight <= 0.005 && _pushVel.y <= 0.35 && corr.y > 0) {
+              corr.y = 0;
+            }
+          }
+
+          groundedList.push({ hand: h, corr });
+        } else {
+          h.grounded = false;
+        }
+      }
+
+      // 4. Apply rig push corrections from grounded hands
+      if (groundedList.length === 1) {
+        playerRig.position.x += groundedList[0].corr.x;
+        playerRig.position.z += groundedList[0].corr.z;
+        jumpHeight = Math.max(0, jumpHeight + groundedList[0].corr.y);
+      } else if (groundedList.length === 2) {
+        playerRig.position.x += (groundedList[0].corr.x + groundedList[1].corr.x) * 0.5;
+        playerRig.position.z += (groundedList[0].corr.z + groundedList[1].corr.z) * 0.5;
+        jumpHeight = Math.max(0, jumpHeight + Math.max(groundedList[0].corr.y, groundedList[1].corr.y));
+      }
+
+      playerRig.position.y = (GROUND_Y + eyeToFloor + jumpHeight) - headLocalPos.y;
+      headWorldPos.copy(headLocalPos).applyQuaternion(playerRig.quaternion).add(playerRig.position);
+
+      if (groundedList.length === 2) {
+        for (const item of groundedList) {
+          computeDesiredHandWorld(item.hand, _desiredHandWorld);
+          item.hand.plantedWorldPos.set(
+            _desiredHandWorld.x,
+            Math.max(GROUND_Y + HAND_RADIUS, _desiredHandWorld.y),
+            _desiredHandWorld.z
+          );
+        }
+      }
+
+      // 5. Head/body collision validation (Mirror)
+      _headMoveVec.copy(headWorldPos).sub(_prevHeadWorld);
+      if (_headMoveVec.lengthSq() > 1e-10) {
+        if (moveSphereWithCollisions(_prevHeadWorld, HEAD_RADIUS, _headMoveVec, HEAD_SLIP_FACTOR, _resolvedHeadPos, _hitNormal)) {
+          playerRig.position.x += _resolvedHeadPos.x - headWorldPos.x;
+          playerRig.position.z += _resolvedHeadPos.z - headWorldPos.z;
+          jumpHeight = Math.max(0, jumpHeight + (_resolvedHeadPos.y - headWorldPos.y));
+          playerRig.position.y = (GROUND_Y + eyeToFloor + jumpHeight) - headLocalPos.y;
+          headWorldPos.copy(headLocalPos).applyQuaternion(playerRig.quaternion).add(playerRig.position);
+        }
+      }
+
+      // 6. StoreVelocities() + Exact Gorilla Tag launch velocity transfer
+      recordRigVelocity(dt, elapsedSec, startRigX, startJumpHeight, startRigZ);
+
+      if (groundedList.length > 0) {
+        const avgMag = denormalizedVelocityAverage.length();
+        if (avgMag > VELOCITY_LIMIT) {
+          if (avgMag * JUMP_MULTIPLIER > MAX_JUMP_SPEED) {
+            playerVelocity.copy(denormalizedVelocityAverage).normalize().multiplyScalar(MAX_JUMP_SPEED);
+          } else {
+            playerVelocity.copy(denormalizedVelocityAverage).multiplyScalar(JUMP_MULTIPLIER);
+          }
+        }
+      } else if (jumpHeight <= 0) {
+        // Floor friction when resting/sliding without hands touching
+        const damp = Math.exp(-5.0 * dt);
+        playerVelocity.x *= damp;
+        playerVelocity.z *= damp;
+        if (Math.hypot(playerVelocity.x, playerVelocity.z) < 0.02) {
+          playerVelocity.x = 0;
+          playerVelocity.z = 0;
+        }
+      }
+
+      // 7. Sync Visual Spheres (clamped strictly above GROUND_Y)
+      headWorldPos.y = Math.max(headWorldPos.y, GROUND_Y + HEAD_RADIUS);
+      headMesh.position.copy(headWorldPos);
+
+      for (const h of handsArr) {
+        if (h.active) {
+          h.mesh.visible = true;
+          if (h.grounded) {
+            h.worldPos.copy(h.plantedWorldPos);
+          } else {
+            computeDesiredHandWorld(h, h.worldPos);
+          }
+          h.worldPos.y = Math.max(h.worldPos.y, GROUND_Y + HAND_RADIUS);
+          h.mesh.position.copy(h.worldPos);
+          h.mesh.material.emissiveIntensity = h.grounded ? 0.35 : 0.0;
+        } else {
+          h.mesh.visible = false;
+        }
+      }
+    }
+
+    // =========================================================================
+    // Session & Resize Events
+    // =========================================================================
+    const hudEl = document.getElementById('hud');
+    const statusEl = document.getElementById('statusText');
+
+    renderer.xr.addEventListener('sessionstart', () => {
+      unlockAudio();
+      eyeToFloor = DEFAULT_EYE_TO_FLOOR;
+      resetPlayer();
+      hudEl.style.display = 'none';
+      xrBtn.style.display = 'none';
+      hackDom.style.display = 'none';
+    });
+
+    renderer.xr.addEventListener('sessionend', () => {
+      ragdollMenu.visible = false;
+      hackMenu.visible = false;
+      prevYPressed = false;
+      xrBtn.style.display = 'block';
+      previousBPressed = false;
+      previousTriggerPressed = false;
+      eyeToFloor = DEFAULT_EYE_TO_FLOOR;
+      resetPlayer();
+      hudEl.style.display = 'block';
+    });
+
+    window.addEventListener('resize', () => {
+      if (renderer.xr.isPresenting) return;
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      desktopCamera.aspect = w / h;
+      desktopCamera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    });
+
+    // =========================================================================
+    // Main Animation Loop
+    // =========================================================================
+    let lastTimeMs = performance.now();
+
+    renderer.setAnimationLoop((timeMs, xrFrame) => {
+      const nowMs = performance.now();
+      const dt = Math.min(Math.max((nowMs - lastTimeMs) / 1000, 0), 0.05);
+      lastTimeMs = nowMs;
+      const elapsedSec = nowMs / 1000;
+
+      const inVR = renderer.xr.isPresenting;
+
+      if (inVR) {
+        handleXRInputs(xrFrame, dt);
+      } else {
+        updateDesktopSimulation(dt);
+      }
+
+      stepGorillaLocomotion(dt, elapsedSec);
+      updateSpawnedRagdolls(dt);
+
+      groundMesh.position.x = Math.floor(playerRig.position.x / GROUND_TILE_SIZE) * GROUND_TILE_SIZE;
+      groundMesh.position.y = GROUND_Y;
+      groundMesh.position.z = Math.floor(playerRig.position.z / GROUND_TILE_SIZE) * GROUND_TILE_SIZE;
+
+      sunLight.target.position.set(headWorldPos.x, GROUND_Y, headWorldPos.z);
+      sunLight.position.set(headWorldPos.x + 5, 12, headWorldPos.z + 4);
+
+      if (!inVR) {
+        const horizDist = Math.cos(orbitPitch) * orbitDist;
+        desktopCamera.position.set(
+          headWorldPos.x + Math.sin(orbitYaw) * horizDist,
+          Math.max(GROUND_Y + 0.18, headWorldPos.y + Math.sin(orbitPitch) * orbitDist),
+          headWorldPos.z + Math.cos(orbitYaw) * horizDist
+        );
+        desktopCamera.lookAt(headWorldPos.x, headWorldPos.y - 0.22, headWorldPos.z);
+
+        const touched = (handStates.left.grounded || handStates.right.grounded) ? ' | Hand touching ground' : '';
+        statusEl.textContent = `Mode: Desktop Preview | Eye-to-floor: ${eyeToFloor.toFixed(2)}m${touched}`;
+      }
+
+      renderer.render(scene, inVR ? vrCamera : desktopCamera);
+    });
+  </script>
+</body>
+</html>

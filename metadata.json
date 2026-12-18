@@ -1,0 +1,6 @@
+{
+  "name": "Gorilla Tag WebXR",
+  "description": "GorillaLocomotion WebXR playground with mirror, procedural ragdolls, and robust VR entry.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
